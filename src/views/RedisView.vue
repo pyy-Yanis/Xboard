@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { redisTree } from '@/utils/redisTree'
 defineOptions({ name: 'RedisView' })
 
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
@@ -61,11 +62,7 @@ const treeData = computed((): TreeOption[] => {
     loaded: true,
     children:
       tab.currentDb === db.db
-        ? tab.keys.map((key) => ({
-            key: `key::${pid}::${db.db}::${encodeURIComponent(key)}`,
-            label: key,
-            isLeaf: true,
-          }))
+        ? redisTree(tab.keys, `${pid}::${db.db}`)
         : [],
   }))
 })
@@ -78,17 +75,25 @@ async function loadDatabases(tab: NonNullable<typeof activeTab.value>) {
     port: profile.port,
     password: profile.password || undefined,
     db: 0,
+    ssh_tunnel: profile.sshTunnel?.enabled ? profile.sshTunnel : undefined,
   })
 }
 
+const latestKeys = new WeakMap<object, number>()
+let keyRequest = 0
 async function loadKeys(tab: NonNullable<typeof activeTab.value>) {
+  const request = ++keyRequest
+  latestKeys.set(tab, request)
+  const db = tab.currentDb
   loadingKeys.value = true
   try {
-    tab.keys = await api.redisKeys(cfgFromTab(tab), tab.keyPattern)
+    const keys = await api.redisKeys(cfgFromTab(tab), tab.keyPattern)
+    if (latestKeys.get(tab) === request && tab.currentDb === db &&
+        (keys.length !== tab.keys.length || keys.some((key, i) => key !== tab.keys[i]))) tab.keys = keys
   } catch (e) {
     message.error(String(e))
   } finally {
-    loadingKeys.value = false
+    if (request === keyRequest) loadingKeys.value = false
   }
 }
 
@@ -102,6 +107,7 @@ async function connect(profileId: string) {
       port: profile.port,
       password: profile.password || undefined,
       db: profile.db,
+      ssh_tunnel: profile.sshTunnel?.enabled ? profile.sshTunnel : undefined,
     })
     const tab = sessions.addRedisTab(profileId)
     tab.currentDb = profile.db
@@ -230,6 +236,12 @@ function parseKeyNode(key: string) {
   return { pid: match[1], db: Number(match[2]), key: decodeURIComponent(match[3]) }
 }
 
+function handleExpand(keys: string[]) {
+  const opened = keys.find(key => key.startsWith('db::') && !expandedKeys.value.includes(key))
+  expandedKeys.value = keys
+  if (opened) void selectDb(opened)
+}
+
 async function selectDb(key: string) {
   const [, pid, dbStr] = key.split('::')
   const db = Number(dbStr)
@@ -237,6 +249,14 @@ async function selectDb(key: string) {
   const tab = sessions.redisTabs.find((t) => t.profileId === pid)
   if (!tab) return
   sessions.activeRedisTabId = tab.id
+  if (loadingDbKey.value === key) return
+  if (tab.currentDb === db && tab.keys.length) {
+    if (!expandedKeys.value.includes(key)) expandedKeys.value = [...expandedKeys.value, key]
+    return
+  }
+  expandedKeys.value = expandedKeys.value.filter(id => !id.startsWith('db::' + pid + '::'))
+  expandedKeys.value.push(key)
+  if (tab.currentDb !== db) tab.keys = []
   tab.currentDb = db
   tab.selectedKey = ''
   tab.result = ''
@@ -244,9 +264,8 @@ async function selectDb(key: string) {
   loadingDbKey.value = key
   try {
     await loadKeys(tab)
-    expandedKeys.value = Array.from(new Set([...expandedKeys.value, key]))
   } finally {
-    loadingDbKey.value = null
+    if (loadingDbKey.value === key) loadingDbKey.value = null
   }
 }
 
@@ -273,7 +292,9 @@ async function readKey(key: string) {
   executingId.value = tab.id
   const start = performance.now()
   try {
-    tab.result = await api.redisReadKey(cfgFromTab(tab), parsed.key)
+    const result = await api.redisReadKey(cfgFromTab(tab), parsed.key)
+    if (tab.currentDb !== parsed.db || tab.selectedKey !== parsed.key) return
+    tab.result = result
     elapsedMs.value = Math.round(performance.now() - start)
     message.success('\u8BFB\u53D6\u6210\u529F')
   } catch (e) {
@@ -313,7 +334,7 @@ async function handleSelect(key: string) {
     await selectDb(key)
     return
   }
-  if (key.startsWith('key::')) selectKeyNode(key)
+  if (key.startsWith('key::')) await readKey(key)
 }
 
 function tabTitle(profileId: string) {
@@ -375,8 +396,7 @@ watch(
         :loading-keys="loadingKeys"
         :refreshing="!!connectingId"
         @select="handleSelect"
-        @expand="expandedKeys = $event"
-        @key-dbl-click="readKey"
+        @expand="handleExpand"
         @conn-dbl-click="refreshProfile"
         @connect="connect"
         @refresh="refreshProfile"
@@ -496,7 +516,7 @@ watch(
                   :autosize="false"
                 />
                 <div v-else class="result-empty">
-                  {{ activeTab ? '\u70B9\u51FB\u5DE6\u4FA7 DB \u6D4F\u89C8 Keys\uFF0C\u53CC\u51FB Key \u6309\u7C7B\u578B\u81EA\u52A8\u8BFB\u53D6' : '\u6682\u65E0\u6267\u884C\u7ED3\u679C' }}
+                  {{ activeTab ? '\u70B9\u51FB\u5DE6\u4FA7 DB \u6D4F\u89C8 Keys\uFF0C单击 Key \u6309\u7C7B\u578B\u81EA\u52A8\u8BFB\u53D6' : '\u6682\u65E0\u6267\u884C\u7ED3\u679C' }}
                 </div>
               </div>
             </div>

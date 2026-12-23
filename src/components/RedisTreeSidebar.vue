@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { useRedisTreeRows } from '@/utils/useRedisTreeRows'
 import { computed, h, ref } from 'vue'
 import {
   AddOutline,
   CreateOutline,
   CubeOutline,
   GridOutline,
+  FolderOutline,
   KeyOutline,
   RefreshOutline,
   TrashOutline,
@@ -41,7 +43,6 @@ const props = defineProps<{
 const emit = defineEmits<{
   select: [key: string]
   expand: [keys: string[]]
-  keyDblClick: [key: string]
   connDblClick: [profileId: string]
   connect: [profileId: string]
   refresh: [profileId: string]
@@ -79,25 +80,36 @@ const filteredTree = computed(() => {
         return null
       })
       .filter(Boolean) as TreeOption[]
-  return filterNodes(props.treeData)
+  // Search returns matching full keys directly under each database.
+  const flatten = (nodes: TreeOption[]): TreeOption[] =>
+    nodes.flatMap(node => String(node.key).startsWith('redisFolder::') ? flatten(node.children || []) : [node])
+  return filterNodes(props.treeData).map(node =>
+    node.children ? { ...node, children: flatten(node.children) } : node,
+  )
 })
 
+const treeRows = useRedisTreeRows(filteredTree, () => props.expandedKeys, 'db::')
+
 function renderPrefix({ option }: { option: TreeOption }) {
+  if (option.loadMore) return null
   const key = String(option.key)
+  if (key.startsWith('redisFolder::')) return h(NIcon, { size: 16 }, () => h(FolderOutline))
   if (key.startsWith('db::')) return h(NIcon, { size: 16, color: 'var(--xb-primary)' }, () => h(GridOutline))
   if (key.startsWith('key::')) return h(NIcon, { size: 16, color: '#9ca3af' }, () => h(KeyOutline))
   return h(NIcon, { size: 16, color: 'var(--xb-primary)' }, () => h(CubeOutline))
 }
 
 function nodeProps({ option }: { option: TreeOption }) {
+  const more = option.loadMore
+  if (typeof more === 'function') return { onClick: () => more() }
   const key = String(option.key)
-  if (key.startsWith('key::')) {
-    return {
-      onDblclick: (e: MouseEvent) => {
-        e.stopPropagation()
-        emit('keyDblClick', key)
-      },
-    }
+  if (key.startsWith('redisFolder::')) {
+    return { onClick: () => {
+      const keys = new Set(props.expandedKeys)
+      if (keys.has(key)) keys.delete(key)
+      else keys.add(key)
+      emit('expand', [...keys])
+    } }
   }
   return {}
 }
@@ -218,7 +230,8 @@ function saveForm() {
       <NTree
         v-if="filteredTree.length"
         block-line
-        :data="filteredTree"
+        :cancelable="false"
+        :data="treeRows"
         :expanded-keys="expandedKeys"
         :render-prefix="renderPrefix"
         :node-props="nodeProps"

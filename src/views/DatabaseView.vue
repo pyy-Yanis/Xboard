@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { redisTree } from '@/utils/redisTree'
 defineOptions({ name: 'DatabaseView' })
 
 import { shallowReactive, computed, defineAsyncComponent, h, markRaw, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, onUnmounted, provide, ref, watch, type VNode } from 'vue'
@@ -375,6 +376,15 @@ const tableEditCache = ref<Record<string, TableEditState>>({})
 const savingQueries = shallowReactive(new Set<string>())
 const uncertainSaves = shallowReactive(new Set<string>())
 const savingTable = computed(() => savingQueries.has(activeQuery.value?.id ?? ''))
+const selectedRows = ref(new Set<number>())
+const selection = computed(() => [...selectedRows.value].sort((a, b) => a - b))
+function actionIndices(index: number) {
+  return selectedRows.value.has(index) ? selection.value : [index]
+}
+function selectedRecords() {
+  return selection.value.map(i => allResultRows.value[i])
+}
+
 const selectedCell = ref<{ row: number; col: string } | null>(null)
 const editingCell = ref<{ row: number; col: string } | null>(null)
 const editDraft = ref('')
@@ -650,7 +660,7 @@ function buildExportPayload() {
   const base = tab.selectedTable || tab.database || 'query-result'
   return {
     columns: result.columns,
-    rows: resultRows(result),
+    rows: selectedRows.value.size ? selectedRecords() : resultRows(result),
     filename: `${base}-${Date.now()}`,
   }
 }
@@ -2709,11 +2719,7 @@ const redisTreeData = computed((): TreeOption[] => {
     loaded: true,
     children:
       tab.currentDb === db.db
-        ? tab.keys.map((key) => ({
-            key: `rkey::${pid}::${db.db}::${encodeURIComponent(key)}`,
-            label: key,
-            isLeaf: true,
-          }))
+        ? redisTree(tab.keys, `${pid}::${db.db}`, 'rkey')
         : [],
   }))
 })
@@ -2802,14 +2808,21 @@ async function loadRedisDatabases(tab: NonNullable<typeof activeRedisTab.value>)
   })
 }
 
+const latestKeys = new WeakMap<object, number>()
+let keyRequest = 0
 async function loadRedisKeys(tab: NonNullable<typeof activeRedisTab.value>) {
+  const request = ++keyRequest
+  latestKeys.set(tab, request)
+  const db = tab.currentDb
   loadingKeys.value = true
   try {
-    tab.keys = await api.redisKeys(cfgFromRedis(tab), tab.keyPattern)
+    const keys = await api.redisKeys(cfgFromRedis(tab), tab.keyPattern)
+    if (latestKeys.get(tab) === request && tab.currentDb === db &&
+        (keys.length !== tab.keys.length || keys.some((key, i) => key !== tab.keys[i]))) tab.keys = keys
   } catch (e) {
     message.error(String(e))
   } finally {
-    loadingKeys.value = false
+    if (request === keyRequest) loadingKeys.value = false
   }
 }
 
@@ -3511,7 +3524,7 @@ function openBulkColumnEdit(col: string) {
   if (!ensureTableEdit()) return
   if (!pagedResultRows.value.length) return
   commitCellEdit()
-  selectedCell.value = null
+  if (!selectedRows.value.size) selectedCell.value = null
   bulkColumnEdit.value = { show: true, col, value: '', picker: null }
   nextTick(() => bulkInput.value?.focus())
 }
@@ -3527,12 +3540,12 @@ function applyBulkColumnEdit(asNull = false) {
   const { col, value } = bulkColumnEdit.value
   if (!query?.queryResult || !tableEditActive.value || savingTable.value || !bulkColumnEdit.value.show) return
   if (asNull ? !bulkField.value?.nullable : !value) return
-  const targets = new Set(pagedResultRows.value)
+  const targets = new Set(selectedRows.value.size ? selectedRecords() : pagedResultRows.value)
   if (!targets.size) return
   const next = asNull ? null : value
   const rows = updateVisibleRows(resultRows(query.queryResult), targets, col, next)
   query.queryResult = { ...query.queryResult, rows: rows as unknown as QueryResult['rows'] }
-  message.success(`已应用到当前页 ${targets.size} 行，请核对后提交`)
+  message.success(`已应用到 ${targets.size} 行，请核对后提交`)
 }
 
 function deleteEditRow(index: number) {
@@ -3541,32 +3554,35 @@ function deleteEditRow(index: number) {
   if (!query?.queryResult || !edit || !tableEditActive.value || savingTable.value) return
   const result = query.queryResult
   const rows = resultRows(result)
-  const row = allResultRows.value[index]
-  const sourceIndex = rows.indexOf(row)
-  if (sourceIndex < 0) return
-  const original = edit.originals[sourceIndex]
+  const indices = actionIndices(index)
+  const targets = new Set(indices.map(i => allResultRows.value[i]))
+  const positions = rows.flatMap((row, i) => targets.has(row) ? [i] : [])
+  if (!positions.length || positions.length !== indices.length) return
+  const pending = positions.filter(i => i >= edit.originals.length).length
+  const original = edit.originals[positions[0]]
   const keys = edit.columns.filter(c => c.key?.toUpperCase() === 'PRI')
     .map(c => `${c.name} = ${original?.[c.name]}`).join('，')
+  const detail = positions.length === 1 && original && keys ? keys : `${positions.length} 行`
   dialog.warning({
     title: '确认删除行',
-    content: original
-      ? `确定删除「${edit.table}」中 ${keys} 的记录吗？点击「提交」后才会写入数据库，提交前可点击「回滚」恢复。`
-      : `确定移除「${edit.table}」中尚未提交的新增行吗？这行内容无法通过回滚恢复。`,
+    content: `确定删除「${edit.table}」中的 ${detail}？已有记录提交后删除，提交前可回滚。` +
+      (pending ? `其中 ${pending} 行尚未提交，移除后无法恢复。` : ''),
     positiveText: '确认删除',
     negativeText: '取消',
     positiveButtonProps: { type: 'error' },
     onPositiveClick: () => {
       if (activeQuery.value !== query || tableEdit.value !== edit || query.queryResult !== result ||
-          savingTable.value || allResultRows.value[index] !== row) {
+          savingTable.value || indices.some(i => !targets.has(allResultRows.value[i]))) {
         message.warning('表格已变化，请重新选择要删除的行')
         return
       }
-      if (original) {
+      const removed = new Set(positions)
+      edit.originals = edit.originals.filter((original, i) => {
+        if (!removed.has(i)) return true
         edit.deleted.push(original)
-        edit.originals.splice(sourceIndex, 1)
-      }
-      const remaining = rows.slice()
-      remaining.splice(sourceIndex, 1)
+        return false
+      })
+      const remaining = rows.filter(row => !targets.has(row))
       editingCell.value = null
       selectedCell.value = null
       query.queryResult = { ...result, rows: remaining as unknown as QueryResult['rows'] }
@@ -3706,6 +3722,14 @@ async function selectRedisDb(key: string) {
   const tab = sessions.redisTabs.find((t) => t.profileId === pid)
   if (!tab) return
   sessions.activeRedisTabId = tab.id
+  if (loadingDbKey.value === key) return
+  if (tab.currentDb === db && tab.keys.length) {
+    if (!expandedKeys.value.includes(key)) expandedKeys.value = [...expandedKeys.value, key]
+    return
+  }
+  expandedKeys.value = expandedKeys.value.filter(id => !id.startsWith('rdb::' + pid + '::'))
+  expandedKeys.value.push(key)
+  if (tab.currentDb !== db) tab.keys = []
   tab.currentDb = db
   tab.selectedKey = ''
   tab.inspect = null
@@ -3714,9 +3738,8 @@ async function selectRedisDb(key: string) {
   loadingDbKey.value = key
   try {
     await loadRedisKeys(tab)
-    expandedKeys.value = Array.from(new Set([...expandedKeys.value, key]))
   } finally {
-    loadingDbKey.value = null
+    if (loadingDbKey.value === key) loadingDbKey.value = null
   }
 }
 
@@ -3739,11 +3762,16 @@ async function inspectRedisKey(keyName: string, tab = activeRedisTab.value) {
   if (!tab) return
   redisExecutingId.value = tab.id
   const start = performance.now()
+  const db = tab.currentDb
   try {
-    tab.inspect = await api.redisInspectKey(cfgFromRedis(tab), keyName)
     tab.selectedKey = keyName
+    tab.inspect = null
+    const info = await api.redisInspectKey(cfgFromRedis(tab), keyName)
+    if (tab.currentDb !== db || tab.selectedKey !== keyName) return
+    tab.inspect = info
     redisElapsedMs.value = Math.round(performance.now() - start)
   } catch (e) {
+    if (tab.currentDb !== db || tab.selectedKey !== keyName) return
     tab.inspect = null
     message.error(String(e))
   } finally {
@@ -4425,6 +4453,10 @@ function onQueryTabMenu(action: string, queryId: string) {
 }
 
 function copyTableCell() {
+  if (selectedRows.value.size) {
+    void copyText(rowsAsTsv(selectedRecords(), resultDataColumns()), '已复制选中行')
+    return
+  }
   const selected = selectedCell.value
   const row = selected ? allResultRows.value[selected.row] : null
   const text = row && selected ? cellCopyText(row[selected.col]) : activeQuery.value?.sql || ''
@@ -4591,7 +4623,7 @@ const resultRowMenuOptions = computed<DropdownOption[]>(() => {
         disabled: !tableName || !activeTab.value?.connected,
       },
       { type: 'divider', key: 'd-mongo-copy' },
-      { label: '复制', key: 'copy-cell', icon: menuIcon('copy') },
+      { label: selectedRows.value.size ? '复制选中行' : '复制', key: 'copy-cell', icon: menuIcon('copy') },
       { label: '复制字段名称', key: 'copy-field', icon: menuIcon('clipboard') },
       {
         label: '复制为',
@@ -4615,13 +4647,13 @@ const resultRowMenuOptions = computed<DropdownOption[]>(() => {
   }
   return [
     {
-      label: '删除记录',
+      label: selectedRows.value.size ? '删除选中记录 (' + selectedRows.value.size + ')' : '删除记录',
       key: 'delete',
       icon: menuIcon('trash-2', '#d03050'),
       disabled: !tableEditActive.value,
     },
     { type: 'divider', key: 'd-copy' },
-    { label: '复制', key: 'copy-cell', icon: menuIcon('copy') },
+    { label: selectedRows.value.size ? '复制选中行' : '复制', key: 'copy-cell', icon: menuIcon('copy') },
     { label: '复制字段名称', key: 'copy-field', icon: menuIcon('clipboard') },
     {
       label: '复制为',
@@ -4630,13 +4662,14 @@ const resultRowMenuOptions = computed<DropdownOption[]>(() => {
       children: [
         { label: 'Insert 语句', key: 'copy-insert' },
         { label: 'Update 语句', key: 'copy-update' },
+        { label: 'JSON', key: 'copy-json' },
         { type: 'divider', key: 'd-tsv' },
         { label: '制表符分隔值 (数据)', key: 'copy-tsv-data' },
         { label: '制表符分隔值 (字段名称)', key: 'copy-tsv-names' },
         { label: '制表符分隔值 (字段名称和数据)', key: 'copy-tsv-both' },
       ],
     },
-    { label: '粘贴', key: 'paste', icon: menuIcon('clipboard'), disabled: !tableEditActive.value },
+    { label: selectedRows.value.size > 1 ? '粘贴到选中行的此列' : '粘贴', key: 'paste', icon: menuIcon('clipboard'), disabled: !tableEditActive.value },
     { type: 'divider', key: 'd-more' },
     { label: '行详情', key: 'detail', icon: menuIcon('eye') },
     { label: '克隆为新行', key: 'clone', icon: menuIcon('file-plus-2'), disabled: !tableEditActive.value },
@@ -4644,6 +4677,7 @@ const resultRowMenuOptions = computed<DropdownOption[]>(() => {
   ]
 })
 
+const detailPosition = computed(() => selection.value.indexOf(rowDetail.value.row))
 const rowDetailItems = computed(() => {
   const row = resultRowAt(rowDetail.value.row)
   if (!row) return []
@@ -4676,7 +4710,8 @@ function openResultRowMenu(e: MouseEvent, rowIndex: number, col?: string) {
   e.stopPropagation()
   const columns = resultDataColumns()
   const nextCol = col && columns.includes(col) ? col : selectedCell.value?.col || columns[0] || ''
-  selectedCell.value = { row: rowIndex, col: col ? nextCol : '' }
+  if (!selectedRows.value.has(rowIndex)) selectedRows.value.clear()
+  selectedCell.value = { row: rowIndex, col: col && !selectedRows.value.size ? nextCol : '' }
   resultRowHoverKey.value = ''
   const rawX = e.clientX
   const rawY = e.clientY
@@ -4797,6 +4832,10 @@ function buildCopyUpdateSql(row: Record<string, unknown>) {
   return `UPDATE ${escapeIdent(table)} SET ${sets.join(', ')} WHERE ${where} LIMIT 1;`
 }
 
+function rowsAsTsv(rows: Record<string, unknown>[], columns: string[]) {
+  return rows.map(r => columns.map(c => cellCopyText(r[c])).join('\t')).join('\n')
+}
+
 async function copyResultRow(
   mode: 'cell' | 'field' | 'insert' | 'update' | 'json' | 'tsv-data' | 'tsv-names' | 'tsv-both',
 ) {
@@ -4824,57 +4863,32 @@ async function copyResultRow(
     message.warning('请先选择一行')
     return
   }
+  const rows = actionIndices(rowIndex).map(resultRowAt)
   if (mode === 'cell') {
-    await copyText(cellCopyText(row[field]), '已复制')
+    await copyText(rowsAsTsv(rows, selectedRows.value.size ? columns : [field]), '已复制')
     return
   }
-  if (mode === 'tsv-data') {
-    await copyText(columns.map((name) => cellCopyText(row[name])).join('\t'), '已复制数据')
-    return
-  }
-  if (mode === 'tsv-both') {
-    await copyText(
-      `${columns.join('\t')}\n${columns.map((name) => cellCopyText(row[name])).join('\t')}`,
-      '已复制字段名称和数据',
-    )
+  if (mode === 'tsv-data' || mode === 'tsv-both') {
+    const header = mode === 'tsv-both' ? columns.join('\t') + '\n' : ''
+    await copyText(header + rowsAsTsv(rows, columns), '已复制数据')
     return
   }
   if (mode === 'json') {
-    const doc: Record<string, unknown> = {}
-    for (const colName of columns) {
-      doc[colName] = isNullValue(row[colName]) ? null : row[colName]
-    }
-    await copyText(JSON.stringify(doc, null, 2), '已复制 JSON 文档')
+    const docs = rows.map(r => Object.fromEntries(columns.map(c => [c, isNullValue(r[c]) ? null : r[c]])))
+    await copyText(JSON.stringify(docs.length === 1 ? docs[0] : docs, null, 2), '已复制 JSON')
     return
   }
   const table = currentResultTableName()
-  if (!table) {
-    message.warning(activeEngine.value === 'mongodb' ? '无法识别集合名' : '无法识别表名')
-    return
-  }
-  if (activeEngine.value === 'mongodb') {
-    if (mode === 'update') {
-      await copyText(buildMongoUpdateCommand(table, columns, row), '已复制 Update 语句')
-      return
+  if (!table) return message.warning('无法识别表名或集合名')
+  const fields = columnsForRowCopy()
+  const commands = rows.map(r => {
+    if (activeEngine.value === 'mongodb') {
+      return mode === 'update' ? buildMongoUpdateCommand(table, columns, r) : buildMongoInsertCommand(table, columns, r)
     }
-    await copyText(buildMongoInsertCommand(table, columns, row), '已复制 Insert 语句')
-    return
-  }
-  if (mode === 'update') {
-    const sql = buildCopyUpdateSql(row)
-    if (!sql) {
-      message.warning('无法生成 UPDATE')
-      return
-    }
-    await copyText(sql, '已复制 UPDATE')
-    return
-  }
-  const sql = buildInsertRowSql(table, columnsForRowCopy(), row, activeEngine.value || 'mysql')
-  if (!sql) {
-    message.warning('无法生成 INSERT')
-    return
-  }
-  await copyText(sql, '已复制 INSERT')
+    return mode === 'update' ? buildCopyUpdateSql(r) : buildInsertRowSql(table, fields, r, activeEngine.value || 'mysql')
+  })
+  if (commands.some(cmd => !cmd)) return message.warning('部分行无法生成语句')
+  await copyText(commands.join('\n'), '已复制语句')
 }
 
 async function pasteResultCell() {
@@ -4890,9 +4904,15 @@ async function pasteResultCell() {
     return
   }
   try {
+    const indices = actionIndices(rowIndex)
+    const targets = new Set(indices.map(resultRowAt))
+    const query = activeQuery.value
+    const result = query?.queryResult
     const text = await navigator.clipboard.readText()
-    if (savingTable.value || resultRowAt(rowIndex) !== row || isLockedEditCell(rowIndex, field)) return
-    setResultCell(row, field, text)
+    if (!query || !result || query !== activeQuery.value || result !== query.queryResult || savingTable.value ||
+        indices.some(i => !targets.has(resultRowAt(i)) || isLockedEditCell(i, field))) return
+    const rows = updateVisibleRows(resultRows(result), targets, field, text)
+    query.queryResult = { ...result, rows: rows as unknown as QueryResult['rows'] }
     message.success('已粘贴', { duration: 1200 })
   } catch {
     message.error('粘贴失败')
@@ -4908,11 +4928,14 @@ function cloneEditRow(rowIndex: number) {
   const edit = tableEdit.value
   const source = resultRowAt(rowIndex)
   if (!query?.queryResult || !edit || !source) return
-  const row: Record<string, unknown> = { ...source }
-  for (const col of edit.columns) {
-    if (isAutoIncrement(col)) row[col.name] = null
-  }
-  const rows = [...resultRows(query.queryResult), row]
+  const copies = actionIndices(rowIndex).map(i => {
+    const row = { ...resultRowAt(i) }
+    for (const col of edit.columns) {
+      if (isAutoIncrement(col)) row[col.name] = null
+    }
+    return row
+  })
+  const rows = [...resultRows(query.queryResult), ...copies]
   query.queryResult = { ...query.queryResult, rows: rows as unknown as QueryResult['rows'] }
   const nextIndex = allResultRows.value.indexOf(resultRows(query.queryResult)[rows.length - 1])
   if (!isTableWorkspace.value) {
@@ -4986,6 +5009,10 @@ function onResultRowMenuSelect(key: string) {
     return
   }
   if (key === 'mongo-delete-doc') {
+    if (tableEditActive.value) {
+      deleteEditRow(row)
+      return
+    }
     const tab = activeTab.value
     const table = currentResultTableName()
     const targetRow = resultRowAt(row)
@@ -4996,16 +5023,18 @@ function onResultRowMenuSelect(key: string) {
     }
     const cfg = cfgFromTab(tab)
     const query = activeQuery.value
-    const filter = (targetRow as MongoRow)[mongoIdentity]
-    if (!filter) return message.warning('缺少原始 _id，请刷新集合')
+    const filters = actionIndices(row).map(i => (resultRowAt(i) as MongoRow)[mongoIdentity])
+    const result = query.queryResult
+    if (filters.some(filter => !filter)) return message.warning('缺少原始 _id，请刷新集合')
     dialog.warning({
       title: '删除文档',
-      content: `确认从 ${tab.database}.${table} 删除 _id 为 ${String(targetRow._id)} 的文档？`,
+      content: `确认从 ${tab.database}.${table} 立即删除 ${filters.length} 个文档？`,
       positiveText: '删除',
       negativeText: '取消',
       async onPositiveClick() {
         try {
-          await api.saveTableEdits(cfg, table, ['delete:' + filter])
+          if (activeQuery.value !== query || query.queryResult !== result) return message.warning('集合已变化，请重新选择')
+          await api.saveTableEdits(cfg, table, filters.map(filter => 'delete:' + filter))
           message.success('文档已删除')
           if (activeQuery.value === query) await loadTableQueryData(tab, query, { keepPage: true })
         } catch (e) {
@@ -5026,19 +5055,6 @@ function onResultRowMenuSelect(key: string) {
       const header = cols.join('\t')
       const body = rows.map((r) => cols.map((c) => cellCopyText(r[c])).join('\t')).join('\n')
       void copyText(`${header}\n${body}`, '已复制当前页数据')
-    }
-    return
-  }
-  if (key === 'blank-copy-json') {
-    const cols = resultDataColumns()
-    const rows = pagedResultRows.value
-    if (cols.length && rows.length) {
-      const list = rows.map((r) => {
-        const item: Record<string, unknown> = {}
-        for (const c of cols) item[c] = r[c] ?? null
-        return item
-      })
-      void copyText(JSON.stringify(list, null, 2), '已复制当前页 JSON')
     }
     return
   }
@@ -5174,6 +5190,19 @@ const pagedResultRows = computed(() => {
 const resultPageOffset = computed(() =>
   isTableWorkspace.value ? 0 : (resultPage.value - 1) * resultPageSize.value,
 )
+
+watch([pagedResultRows, resultPage, () => activeQuery.value?.id], () => {
+  if (selectedRows.value.size) {
+    selectedRows.value.clear()
+    if (!selectedCell.value?.col) selectedCell.value = null
+  }
+  resultRowMenu.value.show = false
+  rowDetail.value.show = false
+  bulkColumnEdit.value.show = false
+})
+watch(selectedCell, cell => {
+  if (!cell || cell.col) selectedRows.value.clear()
+}, { flush: 'sync' })
 
 const resultRangeText = computed(() => {
   if (!resultTotal.value) return ''
@@ -5320,6 +5349,7 @@ function onGridTab(row: number, col: string, shift: boolean) {
 }
 
 provide(RESULT_GRID_KEY, {
+  selectedRows,
   selectedCell,
   editingCell,
   editDraft,
@@ -5520,6 +5550,19 @@ function onKeydown(e: KeyboardEvent) {
   const selected = selectedCell.value
   const result = activeQuery.value?.queryResult
   if (!selected || !result?.columns.length) return
+  if (selectedRows.value.size && !resultRowMenu.value.show && !rowDetail.value.show &&
+      !(e.target as HTMLElement)?.closest('button, [role="dialog"], .n-modal') && !window.getSelection()?.toString()) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+      e.preventDefault()
+      copyTableCell()
+      return
+    }
+    if (e.key === 'Delete' && tableEditActive.value && !e.repeat) {
+      e.preventDefault()
+      deleteEditRow(selected.row)
+      return
+    }
+  }
   const cols = result.columns
   const colIndex = cols.indexOf(selected.col)
   if (e.key === 'ArrowRight' && colIndex < cols.length - 1) {
@@ -5962,7 +6005,7 @@ watch(
               @click="selectedCell && deleteEditRow(selectedCell.row)"
             >
               <template #icon><NIcon><TrashOutline /></NIcon></template>
-              删除行
+              删除行{{ selectedRows.size ? " (" + selectedRows.size + ")" : "" }}
             </NButton>
             <NButton
               class="compact-act"
@@ -5992,7 +6035,7 @@ watch(
             >
               <NButton size="small" quaternary :disabled="!activeQuery?.queryResult?.columns?.length">
                 <template #icon><NIcon><DownloadOutline /></NIcon></template>
-                导出
+                {{ selectedRows.size ? '导出选中行' : '导出' }}
               </NButton>
             </NDropdown>
           </div>
@@ -6198,7 +6241,7 @@ watch(
               <template #tools>
                 <div v-if="bulkColumnEdit.show" class="bulk-bar" @keydown.esc.stop="bulkColumnEdit.show = false">
                   <strong :title="bulkColumnEdit.col">{{ bulkColumnEdit.col }}</strong>
-                  <span>当前页 {{ pagedResultRows.length }} 行</span>
+                  <span>{{ selectedRows.size ? '已选' : '当前页' }} {{ selectedRows.size || pagedResultRows.length }} 行</span>
                   <NDatePicker v-if="bulkColumnKind === 'date' || bulkColumnKind === 'datetime'"
                     size="small" :type="bulkColumnKind" :value="bulkColumnEdit.picker" clearable @update:value="onBulkPicker" />
                   <NTimePicker v-else-if="bulkColumnKind === 'time'" size="small" :value="bulkColumnEdit.picker"
@@ -6301,7 +6344,7 @@ watch(
                         @click="selectedCell && deleteEditRow(selectedCell.row)"
                       >
                         <template #icon><NIcon><TrashOutline /></NIcon></template>
-                        删除行
+                        删除行{{ selectedRows.size ? " (" + selectedRows.size + ")" : "" }}
                       </NButton>
                     </template>
                     <NTooltip trigger="hover">
@@ -6313,7 +6356,7 @@ watch(
                         >
                           <NButton size="small" quaternary :disabled="!activeQuery?.queryResult?.columns?.length">
                             <template #icon><NIcon><DownloadOutline /></NIcon></template>
-                            导出
+                            {{ selectedRows.size ? '导出选中行' : '导出' }}
                           </NButton>
                         </NDropdown>
                       </template>
@@ -6507,6 +6550,11 @@ watch(
       :bordered="false"
     >
       <div class="row-detail-list">
+        <div v-if="selection.length > 1">
+          <NButton size="tiny" :disabled="detailPosition <= 0" @click="rowDetail.row = selection[detailPosition - 1]">上一行</NButton>
+          已选 {{ detailPosition + 1 }} / {{ selection.length }}
+          <NButton size="tiny" :disabled="detailPosition >= selection.length - 1" @click="rowDetail.row = selection[detailPosition + 1]">下一行</NButton>
+        </div>
         <div v-for="item in rowDetailItems" :key="item.name" class="row-detail-item">
           <div class="row-detail-name">
             <strong>{{ item.name }}</strong>

@@ -13,6 +13,7 @@ export type TableEditState = {
 }
 
 export type ResultGridApi = {
+  selectedRows: Ref<Set<number>>
   selectedCell: Ref<{ row: number; col: string } | null>
   editingCell: Ref<{ row: number; col: string } | null>
   editDraft: Ref<string>

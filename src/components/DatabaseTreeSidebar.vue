@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useRedisTreeRows } from '@/utils/useRedisTreeRows'
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type VNode } from 'vue'
 import {
   AddCircleOutline,
@@ -375,7 +376,12 @@ const filteredTree = computed(() => {
         return null
       })
       .filter(Boolean) as TreeOption[]
-  return filterNodes(props.treeData)
+  // Search returns matching full keys directly under each database.
+  const flatten = (nodes: TreeOption[]): TreeOption[] =>
+    nodes.flatMap(node => String(node.key).startsWith('redisFolder::') ? flatten(node.children || []) : [node])
+  return filterNodes(props.treeData).map(node =>
+    node.children ? { ...node, children: flatten(node.children) } : node,
+  )
 })
 
 function renderLabel({ option }: { option: TreeOption }) {
@@ -388,8 +394,12 @@ function renderLabel({ option }: { option: TreeOption }) {
   ])
 }
 
+const treeRows = useRedisTreeRows(filteredTree, () => props.expandedKeys, 'rdb::')
+
 function renderPrefix({ option }: { option: TreeOption }) {
+  if (option.loadMore) return null
   const key = String(option.key)
+  if (key.startsWith('redisFolder::')) return lucideIcon('folder-tree', TREE_ICON_COLORS.key)
   if (key.startsWith('rdb::')) return lucideIcon('database', TREE_ICON_COLORS.redis)
   if (key.startsWith('rkey::')) return lucideIcon('key', TREE_ICON_COLORS.key)
   if (key.startsWith('db::')) return lucideIcon('database', TREE_ICON_COLORS.database)
@@ -698,8 +708,13 @@ function toggleExpand(key: string) {
 }
 
 function nodeProps({ option }: { option: TreeOption }) {
+  const more = option.loadMore
+  if (typeof more === 'function') return { onClick: () => more() }
   const key = String(option.key)
   const mark = { 'data-xb-key': key }
+  if (key.startsWith('redisFolder::')) {
+    return { ...mark, onClick: () => toggleExpand(key) }
+  }
   if (key.startsWith('db::')) {
     return {
       ...mark,
@@ -711,7 +726,8 @@ function nodeProps({ option }: { option: TreeOption }) {
       onContextmenu: (e: MouseEvent) => openNodeContext(e, key, 'db'),
     }
   }
-  if (key.startsWith('folder::') || key.startsWith('pgschema::') || key.startsWith('rdb::')) {
+  if (key.startsWith('rdb::')) return mark
+  if (key.startsWith('folder::') || key.startsWith('pgschema::')) {
     return {
       ...mark,
       onClick: () => emit('select', key),
@@ -1101,7 +1117,7 @@ watch(
           <div v-if="isConnExpanded(p.id) && filteredTree.length" class="conn-children tree-wrap">
             <NTree
               block-line
-              :data="filteredTree"
+              :data="treeRows"
               :expanded-keys="expandedKeys"
               :selected-keys="selectedKeys"
               :render-label="renderLabel"

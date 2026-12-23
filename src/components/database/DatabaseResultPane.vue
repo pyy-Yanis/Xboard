@@ -391,7 +391,7 @@ function paint() {
     const y = r * ROW_HEIGHT - sTop
     const globalRow = offsetBase + r
     const row = rows[r]
-    const isRowSelected = sel?.row === globalRow
+    const isRowSelected = selectedRows.value.has(globalRow) || sel?.row === globalRow
 
     if (isRowSelected) {
       ctx.fillStyle = theme.rowSelBg
@@ -407,10 +407,10 @@ function paint() {
       const x = rnW + offsets[c] - sLeft
       const w = col.width
       const val = row[col.key]
-      const isCellSelected = isRowSelected && sel?.col === col.key
+      const isCellSelected = sel?.row === globalRow && sel?.col === col.key
       const isDirty = editActive && (isNewRow || !valuesEqual(origRow?.[col.key], val))
 
-      if (props.bulkField === col.key) {
+      if (props.bulkField === col.key && (!selectedRows.value.size || isRowSelected)) {
         ctx.fillStyle = theme.cellSelBg
         ctx.fillRect(x, y, w, ROW_HEIGHT)
       } else if (isCellSelected && isDirty) {
@@ -471,7 +471,7 @@ function paint() {
     for (let r = startRow; r <= endRow; r++) {
       const y = r * ROW_HEIGHT - sTop
       const globalRow = offsetBase + r
-      const isRowSelected = sel?.row === globalRow
+      const isRowSelected = selectedRows.value.has(globalRow) || sel?.row === globalRow
       if (isRowSelected) {
         ctx.fillStyle = theme.rowSelNumBg
         ctx.fillRect(0, y, rnW, ROW_HEIGHT)
@@ -541,16 +541,56 @@ function hitTestCell(e: MouseEvent): { localRow: number; globalRow: number; colK
   return { localRow, globalRow, colKey: dataCols.value[colIdx].key }
 }
 
+const selectedRows = grid?.selectedRows ?? ref(new Set<number>())
+let anchor: number | null = null
+
+function clearRows() {
+  selectedRows.value.clear()
+  anchor = null
+}
+
+watch(() => [props.rows, props.page, props.rowOffset], () => { anchor = null })
+watch(() => grid?.selectedCell.value, cell => {
+  if (!cell || cell.col) {
+    clearRows()
+    anchor = cell?.row ?? null
+  }
+})
+
+function togglePage() {
+  if (!grid) return
+  if (grid.editingCell.value) grid.commitCellEdit()
+  const all = selectedRows.value.size === props.rows.length
+  clearRows()
+  if (!all) {
+    selectedRows.value = new Set(props.rows.map((_, i) => baseOffset.value + i))
+    anchor = baseOffset.value
+  }
+  grid.selectedCell.value = anchor === null ? null : { row: anchor, col: '' }
+}
+
 function onViewportClick(e: MouseEvent) {
   onViewportScroll()
   const hit = hitTestCell(e)
   if (!hit || !grid) return
-  if (hit.colKey) {
+  if (hit.colKey && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+    clearRows()
+    anchor = hit.globalRow
     grid.startCellEdit(hit.globalRow, hit.colKey)
   } else {
     if (grid.editingCell.value) grid.commitCellEdit()
     // 行号只选中整行，不聚焦首列或触发横向滚动。
-    grid.selectedCell.value = { row: hit.globalRow, col: '' }
+    const row = hit.globalRow
+    const rows = selectedRows.value
+    if (e.shiftKey && anchor !== null) {
+      if (!e.ctrlKey && !e.metaKey) rows.clear()
+      for (let i = Math.min(anchor, row); i <= Math.max(anchor, row); i++) rows.add(i)
+    } else {
+      if (rows.has(row)) rows.delete(row)
+      else rows.add(row)
+      anchor = row
+    }
+    grid.selectedCell.value = rows.size ? { row: rows.has(row) ? row : [...rows][0], col: '' } : null
   }
 }
 
@@ -687,6 +727,7 @@ onBeforeUnmount(() => {
 
 watch(
   () => [
+    selectedRows.value.size,
     props.showTable,
     props.bulkField,
     props.sourceIndices,
@@ -768,7 +809,11 @@ watch(
             class="cg-th cg-th-rownum"
             :style="{ width: `${rowNumWidth}px` }"
           >
-            #
+            <input type="checkbox" title="全选本页 · 点击行号多选 · Shift 连选"
+              :checked="rows.length > 0 && selectedRows.size === rows.length"
+              :indeterminate="selectedRows.size > 0 && selectedRows.size < rows.length"
+              @change="togglePage" />
+            {{ selectedRows.size || '#' }}
           </div>
           <div class="cg-header-clip">
             <div

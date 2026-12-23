@@ -1,6 +1,7 @@
 <script setup lang="ts">
 defineOptions({ name: 'FtpView' })
 
+import ServerSummary from '@/components/ServerSummary.vue'
 import { computed, defineAsyncComponent, h, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch, type VNode } from 'vue'
 import {
   useDialog,
@@ -89,8 +90,8 @@ const paneAlive = usePageAlive()
 
 const connectingId = ref<string | null>(null)
 const activeProfileId = ref<string | null>(null)
-const panelMode = ref<'terminal' | 'files' | 'ai'>('terminal')
-type SshWorkspace = 'server' | 'docker' | 'sites' | 'uptime' | 'ssl' | 'tunnel'
+const panelMode = ref<'terminal' | 'files' | 'ai' | 'both'>('both')
+type SshWorkspace = 'server' | 'docker' | 'sites' | 'uptime' | 'ssl' | 'tunnel' | 'system'
 const sshWorkspace = ref<SshWorkspace>((localStorage.getItem('xb-ssh-ws') as SshWorkspace) || 'server')
 const siteScan = ref<RemoteSiteScan>({ sites: [], certs: [], nginx: false, bt: false })
 const siteLoading = ref(false)
@@ -234,6 +235,29 @@ const checkedRows = computed(() => {
   return (activeTab.value?.files || []).filter((row) => names.has(row.name))
 })
 
+const showFiles = computed(() => activeKind.value === 'ssh' && ['both', 'files'].includes(panelMode.value))
+const sizes = ref(new Map<FtpFileEntry, string>())
+const measuring = ref(false)
+watch(() => activeTab.value?.files, () => sizes.value.clear())
+
+async function measureDirectory(row: FtpFileEntry) {
+  const tab = activeTab.value
+  if (!tab || measuring.value) return
+  const path = joinRemote(tab.currentPath || '/', row.name)
+  measuring.value = true
+  try {
+    const output = await api.ftpExec(tab.backendSessionId,
+      `du -sk -- ${shQuote(path)} 2>/dev/null && echo XB_DONE`, 8)
+    const match = output.trim().match(/^(\d+)\s[\s\S]*\nXB_DONE$/)
+    if (!match) throw new Error('目录统计未完成，请检查权限或稍后重试')
+    if (tab === activeTab.value && tab.files.includes(row)) sizes.value.set(row, formatSize(Number(match[1]) * 1024))
+  } catch (error) {
+    message.warning(String(error))
+  } finally {
+    measuring.value = false
+  }
+}
+
 const fileColumns: DataTableColumns<FtpFileEntry> = [
   { type: 'selection', multiple: true, width: 36 },
   {
@@ -251,7 +275,13 @@ const fileColumns: DataTableColumns<FtpFileEntry> = [
     title: '\u5927\u5C0F',
     key: 'size',
     width: 110,
-    render: (row) => (row.is_dir ? '-' : formatSize(row.size)),
+    render: (row) => row.is_dir
+      ? h(NButton, {
+          text: true, size: 'tiny', disabled: measuring.value, title: '统计目录占用（点击重新计算）',
+          onClick: (e: MouseEvent) => { e.stopPropagation(); void measureDirectory(row) },
+          onDblclick: (e: MouseEvent) => e.stopPropagation(),
+        }, () => sizes.value.get(row) || '计算大小')
+      : formatSize(row.size),
   },
   { title: '\u4FEE\u6539\u65F6\u95F4', key: 'modified', width: 160, render: (row) => row.modified ?? '-' },
   {
@@ -323,11 +353,11 @@ async function connect(profileId: string) {
           })
         : await api.ftpConnect(sshConnectFields(profile))
     const tab = sessions.addFtpTab(profileId, res.session_id)
-    tab.currentPath = res.cwd || (kind === 'ssh' ? '/' : '')
+    tab.currentPath = kind === 'ssh' ? '/' : res.cwd || ''
     tab.terminalOutput = kind === 'ssh' ? tab.terminalOutput : `${res.message}\r\n`
     activeProfileId.value = profileId
-    panelMode.value = 'terminal'
-    if (kind === 'ssh') await listDir(tab, '.')
+    panelMode.value = kind === 'ssh' ? 'both' : 'terminal'
+    if (kind === 'ssh') await listDir(tab, '/')
     await nextTick()
     terminalRef.value?.fit()
     message.success(res.message ?? '连接成功')
@@ -507,6 +537,7 @@ async function reconnectActive() {
     await api.ftpDisconnect(tab.backendSessionId).catch(() => {})
     const res = await openShellSession(profile)
     tab.backendSessionId = res.session_id
+    if (activeKind.value === 'ssh') await listDir(tab, '/')
     tab.terminalOutput = res.message ? `${res.message}\r\n` : ''
     tab.splitSessionId = null
     tab.splitMode = null
@@ -531,9 +562,10 @@ async function newTerminal() {
   try {
     const res = await openShellSession(profile)
     const tab = sessions.addFtpTab(profile.id, res.session_id, true)
-    tab.currentPath = res.cwd || (profile.kind === 'ssh' || !profile.kind ? '/' : '')
+    tab.currentPath = (profile.kind || 'ssh') === 'ssh' ? '/' : res.cwd || ''
     tab.terminalOutput = res.message ? `${res.message}\r\n` : ''
-    panelMode.value = 'terminal'
+    panelMode.value = (profile.kind || 'ssh') === 'ssh' ? 'both' : 'terminal'
+    if (panelMode.value === 'both') await listDir(tab, '/')
     sshWorkspace.value = 'server'
     await nextTick()
     terminalRef.value?.fit()
@@ -1262,7 +1294,7 @@ async function uploadFiles(remoteDir?: string) {
 
 function isOverFilePanel(x: number, y: number, scale = 1) {
   const el = filePanelRef.value
-  if (!el) return panelMode.value === 'files'
+  if (!el) return showFiles.value
   const rect = el.getBoundingClientRect()
   const lx = x / (scale || 1)
   const ly = y / (scale || 1)
@@ -2024,7 +2056,7 @@ onMounted(async () => {
       }
       const pos = payload.position
       const overPanel =
-        panelMode.value === 'files' &&
+        showFiles.value &&
         (!pos || isOverFilePanel(pos.x, pos.y, scale))
       if (payload.type === 'enter' || payload.type === 'over') {
         dropActive.value = overPanel && !showUpload.value
@@ -2080,7 +2112,7 @@ onUnmounted(() => {
 })
 
 watch(activeKind, (kind) => {
-  if (kind !== 'ssh') panelMode.value = 'terminal'
+  panelMode.value = kind === 'ssh' ? 'both' : 'terminal'
 })
 
 watch(panelMode, (mode) => {
@@ -2176,6 +2208,7 @@ onUnmounted(() => aiDrawer.unregister('ftp'))
       <button type="button" :class="{ on: sshWorkspace === 'ssl' }" @click="sshWorkspace = 'ssl'"><NIcon size="16"><ShieldCheckmarkOutline /></NIcon>SSL 证书</button>
       <button type="button" :class="{ on: sshWorkspace === 'uptime' }" @click="sshWorkspace = 'uptime'"><NIcon size="16"><PulseOutline /></NIcon>网页监控</button>
       <button type="button" :class="{ on: sshWorkspace === 'tunnel' }" @click="sshWorkspace = 'tunnel'"><NIcon size="16"><GitNetworkOutline /></NIcon>内网穿透</button>
+      <button type="button" :class="{ on: sshWorkspace === 'system' }" @click="sshWorkspace = 'system'"><NIcon size="16"><ServerOutline /></NIcon>系统信息</button>
     </div>
     <div
       ref="remoteWorkspaceRef"
@@ -2227,7 +2260,8 @@ onUnmounted(() => aiDrawer.unregister('ftp'))
             />
           </NTabs>
           <div v-if="activeKind === 'ssh' && sshWorkspace === 'server'" class="mode-switch">
-            <NRadioGroup v-model:value="panelMode" size="small" @update:value="mode => { if (mode === 'files') void syncFilesToTerminalCwd() }" :disabled="!activeTab">
+            <NRadioGroup v-model:value="panelMode" size="small" @update:value="mode => { if (mode === 'files' || mode === 'both') void syncFilesToTerminalCwd() }" :disabled="!activeTab">
+              <NRadioButton value="both">同屏</NRadioButton>
               <NRadioButton value="terminal">
                 <span class="mode-lab">
                   <NIcon size="14"><TerminalOutline /></NIcon>
@@ -2244,6 +2278,10 @@ onUnmounted(() => aiDrawer.unregister('ftp'))
           </div>
         </div>
 
+        <template v-if="sshWorkspace === 'system' && paneAlive">
+          <ServerSummary v-if="activeKind === 'ssh' && activeSessionId" :key="activeSessionId" :session-id="activeSessionId" />
+          <OpsEmpty v-else kind="server" title="系统信息" description="请先从左侧连接 SSH 服务器" />
+        </template>
         <RemoteDockerPanel
           v-if="sshWorkspace === 'docker'"
           :connected="!!activeTab"
@@ -2345,7 +2383,7 @@ onUnmounted(() => aiDrawer.unregister('ftp'))
               </template>
             </div>
 
-            <div v-if="paneAlive && panelMode === 'files'" ref="filePanelRef" class="file-panel-host">
+            <div v-if="paneAlive && showFiles" ref="filePanelRef" class="file-panel-host">
               <FtpFileBrowser
                 :files="activeTab.files"
                 :columns="fileColumns"
